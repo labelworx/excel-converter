@@ -7,6 +7,8 @@ use LabelWorx\ExcelConverter\Exceptions\ExcelConverterException;
 use LabelWorx\ExcelConverter\Facades\ExcelConverter;
 use PhpOffice\PhpSpreadsheet\Cell\Cell;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
+use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use PHPUnit\Framework\Attributes\Test;
 use Tests\ConverterTestCase;
 
@@ -159,7 +161,8 @@ class ConvertFromXLSXTest extends ConverterTestCase
     #[Test]
     public function empty_date_formatted_cell_produces_empty_string(): void
     {
-        $converter = new class('', '', ',', '"', '', '', null, 'Y-m-d') extends ConvertFromXLSX {
+        $converter = new class('', '', ',', '"', '', '', null, 'Y-m-d') extends ConvertFromXLSX
+        {
             public function callGetDate(Cell $cell): string
             {
                 return $this->getDate($cell);
@@ -167,7 +170,7 @@ class ConvertFromXLSXTest extends ConverterTestCase
         };
 
         // A cell with a date format code but no value — getCalculatedValue() returns null
-        $cell = (new Spreadsheet())->getActiveSheet()->getCell('A1');
+        $cell = (new Spreadsheet)->getActiveSheet()->getCell('A1');
         $cell->getStyle()->getNumberFormat()->setFormatCode('yyyy-mm-dd');
 
         $this->assertSame('', $converter->callGetDate($cell));
@@ -189,7 +192,8 @@ class ConvertFromXLSXTest extends ConverterTestCase
     #[Test]
     public function cells_with_array_formula_values_produce_empty_string_without_throwing(): void
     {
-        $converter = new class('', '', ',', '"', '', '', null, 'Y-m-d') extends ConvertFromXLSX {
+        $converter = new class('', '', ',', '"', '', '', null, 'Y-m-d') extends ConvertFromXLSX
+        {
             public function callRemoveNewLines(mixed $value): string
             {
                 return $this->removeNewLines($value);
@@ -213,5 +217,39 @@ class ConvertFromXLSXTest extends ConverterTestCase
             ->toCSV($csv_file);
 
         $this->assertFileDoesNotExist($csv_file);
+    }
+
+    #[Test]
+    public function styled_empty_cells_beyond_the_data_are_not_exported(): void
+    {
+        $xlsx_file = sys_get_temp_dir() . '/styled_range.xlsx';
+        $csv_file = sys_get_temp_dir() . '/styled_range.csv';
+
+        $spreadsheet = new Spreadsheet;
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->fromArray([
+            ['one', 'two', 'date'],
+            ['blue', 'orange', 44044],
+            ['red', null, 44045],
+        ]);
+        $sheet->getStyle('C2:C3')->getNumberFormat()->setFormatCode(NumberFormat::FORMAT_DATE_YYYYMMDD);
+
+        // Formatting applied well past the data, plus a frozen header row,
+        // mirrors user sheets that previously exhausted memory on conversion.
+        $sheet->getStyle('A1:J2000')->getFont()->setBold(true);
+        $sheet->freezePane('A2');
+
+        (new Xlsx($spreadsheet))->save($xlsx_file);
+        $spreadsheet->disconnectWorksheets();
+
+        ExcelConverter::source($xlsx_file)->toCSV($csv_file);
+
+        $this->assertSame(
+            "one,two,date\nblue,orange,2020-08-01\nred,,2020-08-02\n",
+            file_get_contents($csv_file),
+        );
+
+        unlink($xlsx_file);
+        unlink($csv_file);
     }
 }
