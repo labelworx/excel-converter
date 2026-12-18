@@ -7,6 +7,7 @@ use PhpOffice\PhpSpreadsheet\Cell\Cell;
 use PhpOffice\PhpSpreadsheet\Reader\IReader;
 use PhpOffice\PhpSpreadsheet\Shared\Date;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Worksheet\CellIterator;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 
 abstract class AbstractConvertFromExcel extends BaseConverter
@@ -16,26 +17,38 @@ abstract class AbstractConvertFromExcel extends BaseConverter
     public function convert(): void
     {
         $reader = $this->createReader();
-        // setReadDataOnly(false) is required — formatting must be loaded for Date::isDateTime() to work
+        // setReadDataOnly(false) is required — number formats must be loaded to detect date cells
         $reader->setReadDataOnly(false);
+        // Skip cells that only carry formatting so styled-but-empty ranges are never loaded
+        if (method_exists($reader, 'setReadEmptyCells')) {
+            $reader->setReadEmptyCells(false);
+        }
         $spreadsheet = $reader->load($this->source);
 
-        $this->processSheet($this->getWorksheet($spreadsheet));
+        try {
+            $this->processSheet($this->getWorksheet($spreadsheet));
+        } finally {
+            $spreadsheet->disconnectWorksheets();
+        }
     }
 
     private function processSheet(Worksheet $worksheet): void
     {
         $handle = fopen($this->destination, 'wb');
 
-        foreach ($worksheet->getRowIterator() as $workSheetRow) {
-            $cellIterator = $workSheetRow->getCellIterator();
+        // Bound iteration to cells holding values: styled-but-empty ranges (e.g. formatting
+        // applied to whole columns) would otherwise be walked and materialised cell by cell.
+        $highestRow = $worksheet->getHighestDataRow();
+        $highestColumn = $worksheet->getHighestDataColumn();
+
+        foreach ($worksheet->getRowIterator(1, $highestRow) as $workSheetRow) {
+            $cellIterator = $workSheetRow->getCellIterator('A', $highestColumn);
             $cellIterator->setIterateOnlyExistingCells(false);
+            $cellIterator->setIfNotExists(CellIterator::IF_NOT_EXISTS_RETURN_NULL);
 
             $rowData = [];
             foreach ($cellIterator as $cell) {
-                $rowData[] = Date::isDateTime($cell)
-                    ? $this->getDate($cell)
-                    : $this->removeNewLines($cell->getCalculatedValue());
+                $rowData[] = $this->formatCell($cell);
             }
 
             $rowData = $this->pruneTrailingEmptyCells($rowData);
@@ -48,6 +61,36 @@ abstract class AbstractConvertFromExcel extends BaseConverter
         }
 
         fclose($handle);
+    }
+
+    private function formatCell(?Cell $cell): string
+    {
+        if ($cell === null) {
+            return '';
+        }
+
+        $value = $cell->getCalculatedValue();
+
+        return $this->isDateCell($cell, $value)
+            ? $this->getDate($cell)
+            : $this->removeNewLines($value);
+    }
+
+    /**
+     * Reads the number format by xf index rather than via Date::isDateTime(), which
+     * calls Worksheet::getStyle() and re-selects cells on every invocation.
+     */
+    private function isDateCell(Cell $cell, mixed $value): bool
+    {
+        if (! is_numeric($value)) {
+            return false;
+        }
+
+        $numberFormat = $cell->getWorksheet()->getParentOrThrow()
+            ->getCellXfByIndex($cell->getXfIndex())
+            ->getNumberFormat();
+
+        return Date::isDateTimeFormat($numberFormat);
     }
 
     protected function getDate(Cell $cell): string
